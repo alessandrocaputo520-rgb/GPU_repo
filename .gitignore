@@ -1,0 +1,18 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+.vs/
+
+# IDE & OS
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+Thumbs.db
+.DS_Store
+
+# Profiling & Benchmarks
+*.ncu-rep
+*.nsys-rep
+*.csv
