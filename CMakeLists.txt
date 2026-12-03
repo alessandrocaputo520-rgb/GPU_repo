@@ -101,7 +101,11 @@ target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_LOADER_GLAD)
 # ------------------------------------------------------------------------------
 add_executable(hydraulic_erosion
     src/main.cpp
+    src/gl/shader.cpp
+    src/gl/camera.cpp
+    src/gl/terrain_mesh.cpp
     src/cuda/fbm_kernel.cu
+    src/cuda/mesh_interop.cu
 )
 
 target_include_directories(hydraulic_erosion PRIVATE

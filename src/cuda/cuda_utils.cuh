@@ -25,3 +25,11 @@
             std::exit(EXIT_FAILURE);                                                     \
         }                                                                                \
     } while (0)
+
+namespace erosion::cuda {
+
+inline int divUp(int total, int blockSize) {
+    return (total + blockSize - 1) / blockSize;
+}
+
+} // namespace erosion::cuda

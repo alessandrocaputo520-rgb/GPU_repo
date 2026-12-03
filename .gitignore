@@ -6,11 +6,15 @@ cmake-build-*/
 
 # IDE & OS
 .vscode/
+.idea/
 *.user
 *.suo
 *.sln.docstates
 Thumbs.db
 .DS_Store
+
+# Dear ImGui saves window/layout state locally
+imgui.ini
 
 # Profiling & Benchmarks
 *.ncu-rep
