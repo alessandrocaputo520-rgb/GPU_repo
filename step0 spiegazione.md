@@ -145,9 +145,18 @@ CUDA-GL Interop  : READY
    ```powershell
    cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat`" >nul && cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFETCHCONTENT_UPDATES_DISCONNECTED=ON"
    ```
+
+   ```powershell
+   cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" >nul && cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFETCHCONTENT_UPDATES_DISCONNECTED=ON"
+   ```
+
 2. **Compilazione:**
    ```powershell
    cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat`" >nul && cmake --build build -j"
+   ```
+
+   ```powershell
+   cmd /c "`"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" >nul && cmake --build build -j"
    ```
 3. **Esecuzione:**
    - Modalità grafica con finestra Dear ImGui:
