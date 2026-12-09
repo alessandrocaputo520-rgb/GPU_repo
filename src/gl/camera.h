@@ -38,6 +38,7 @@ private:
     // Stato Orbit
     glm::vec3 target_{0.0f, 45.0f, 0.0f};
     float distance_ = 980.0f;
+    float maxOrbitDistance_ = 3500.0f;
     float orbitYawDeg_ = 45.0f;
     float orbitPitchDeg_ = 30.0f;
 

@@ -21,13 +21,16 @@ GPU_Polito/
 ├── CMakeLists.txt
 ├── shaders/                     # Predisposta per terrain.vert / terrain.frag (Step 1)
 ├── src/
-│   ├── main.cpp                 # Finestra GLFW, GLAD, Dear ImGui e verifica CUDA-GL
-│   ├── common/                  # Predisposta per erosion_params.h e metrics.h
+│   ├── main.cpp                 # Finestra GLFW, GLAD, Dear ImGui e verifica CUDA-GL (Windows Optimus guardato #ifdef _WIN32)
+│   ├── bench_main.cpp           # Runner headless puro (zero OpenGL/GLFW, adatto a cluster HPC Linux)
+│   ├── common/                  # erosion_params.h (preset terreno, benchmark suite BM-01..BM-06, PCG, pesi brush)
 │   ├── cpu/                     # Predisposta per fbm_cpu.cpp ed erosion_cpu.cpp
-│   ├── gl/                      # Predisposta per shader, camera e terrain_mesh
+│   ├── gl/                      # shader, camera e terrain_mesh
 │   └── cuda/
 │       ├── cuda_utils.cuh       # Macro CUDA_CHECK e CUDA_CHECK_LAST_ERROR
-│       └── fbm_kernel.cu        # Stub temporaneo con kernel smoke-test per Step 0
+│       ├── cuda_kernels.h       # Dichiarazioni host dei kernel CUDA
+│       ├── fbm_kernel.cu        # Kernel fBm procedurale con i 4 preset geologici
+│       └── mesh_interop.cu      # Mapping VBO zero-copy e normali centrali
 └── build/                       # Generata da CMake (ignorata da git)
 ```
 
@@ -35,14 +38,20 @@ GPU_Polito/
 
 ## 3. Analisi di `CMakeLists.txt` (Scelte e Accorgimenti Tecnici)
 
-### 3.1 Compatibilità Multi-GPU (`RTX 3070` + `RTX 5060`)
+### 3.1 Compatibilità Multi-GPU (`RTX 3070` + `RTX 5060` + HPC Politecnico)
 ```cmake
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES "86;120" CACHE STRING "CUDA architectures (86=RTX 3070, 120=RTX 5060)")
 endif()
+option(ENABLE_GUI "Build interactive OpenGL/GLFW/ImGui viewer (OFF for headless HPC clusters)" ON)
 ```
 - Con `nvcc --list-gpu-arch` su **CUDA 13.4** (`V13.4.92`) è stato verificato il supporto nativo sia a `compute_86` (Ampere, RTX 3070 / 3070 Laptop) sia a `compute_120` (Blackwell, RTX 5060 / 5060 Laptop).
-- Compilando con `"86;120"`, `nvcc` genera codice macchina SASS per entrambe le architetture nello stesso eseguibile. In alternativa, su una singola macchina si può passare `-DCMAKE_CUDA_ARCHITECTURES=native`.
+- Compilando con `"86;120"`, `nvcc` genera codice macchina SASS per entrambe le architetture nello stesso eseguibile.
+- Sui nodi **HPC Politecnico** (Linux headless senza display/X11 né accesso internet ai repo esterni), si può compilare il solo eseguibile `hydraulic_erosion_bench` disattivando `FetchContent` e OpenGL con:
+  ```bash
+  cmake -B build_hpc -DCMAKE_BUILD_TYPE=RelWithDebInfo -DENABLE_GUI=OFF -DCMAKE_CUDA_ARCHITECTURES=native
+  cmake --build build_hpc -j
+  ```
 
 ### 3.2 Compatibilità CMake 4.4 (`CMAKE_POLICY_VERSION_MINIMUM 3.5`)
 - Su **CMake 4.4.0-rc2**, librerie esterne con `cmake_minimum_required` inferiore a `3.5` (come `glm 1.0.1` e `glad v0.1.36`) genererebbero un errore bloccante di policy.
@@ -75,9 +84,10 @@ Le quattro librerie grafiche/matematiche sono scaricate automaticamente in `buil
 
 > **Nota su `GLAD_REPRODUCIBLE ON`:** senza questa opzione, durante la compilazione GLAD esegue uno script Python che scarica `gl.xml` da GitHub. Abilitandola, usa la copia inclusa nel repository rendendo possibili le build successive completamente offline.
 
-### 3.6 Librerie di Sistema e Post-Build
-- Collegamento a `CUDA::cudart`, `OpenGL::GL` e `OpenMP::OpenMP_CXX` (rilevato `OpenMP 2.0`).
-- Regola `POST_BUILD` che copia automaticamente la cartella `shaders/` nella directory dell'eseguibile (`build/shaders/`).
+### 3.6 Librerie di Sistema, Target Headless e Post-Build
+- Collegamento a `CUDA::cudart`, `CUDA::curand` (per il confronto *GPU Naive cuRAND* vs *GPU Optimized stateless PCG*) e `OpenMP::OpenMP_CXX` su entrambi i target; `OpenGL::GL`, `glfw`, `glm::glm`, `glad`, `imgui` sono collegati solo a `hydraulic_erosion` quando `ENABLE_GUI=ON`.
+- Target **`hydraulic_erosion_bench`** (`src/bench_main.cpp`): sempre compilato, zero dipendenze grafiche.
+- Regola `POST_BUILD` che copia automaticamente la cartella `shaders/` nella directory dell'eseguibile (`build/shaders/`) quando `ENABLE_GUI=ON`.
 
 ---
 
@@ -101,13 +111,15 @@ Nello **Step 1** questo stub verrà sostituito con il generatore procedurale fBm
 
 ### 4.4 `src/main.cpp`
 Esegue la verifica completa dell'ambiente GPU + Grafica:
-1. **Force NVIDIA GPU (Optimus):**
+1. **Force NVIDIA GPU (Optimus, solo Windows):**
    ```cpp
+   #ifdef _WIN32
    extern "C" {
    __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
    }
+   #endif
    ```
-   Sui portatili Windows con grafica ibrida, forza il driver a eseguire OpenGL sulla GPU dedicata NVIDIA invece che sulla iGPU integrata; senza questo export, la registrazione del VBO con `cudaGraphicsGLRegisterBuffer` fallirebbe.
+   Sui portatili Windows con grafica ibrida, forza il driver a eseguire OpenGL sulla GPU dedicata NVIDIA invece che sulla iGPU integrata; è protetto con `#ifdef _WIN32` per garantire la compilazione anche su Linux.
 2. **Inizializzazione OpenGL 4.5 Core + GLAD + GLFW:** crea una finestra `1280x720` (o invisibile se avviato con `--check`).
 3. **Raccolta info di sistema (`gatherSystemInfo`):**
    - legge nome GPU, Compute Capability, VRAM totale, versione Driver/Runtime CUDA;

@@ -13,6 +13,11 @@ __device__ __forceinline__ float lerpf(float a, float b, float t) {
     return a + t * (b - a);
 }
 
+__device__ __forceinline__ float smoothstepf(float edge0, float edge1, float x) {
+    const float t = fminf(fmaxf((x - edge0) / (edge1 - edge0), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 __device__ __forceinline__ float grad2D(int ix, int iy, float dx, float dy, uint32_t seed) {
     // Combina coordinate intere e seed con PCG hash per ottenere una direzione gradiente pseudo-casuale
     uint32_t h = erosion::pcg_hash(static_cast<uint32_t>(ix) * 374761393u ^
@@ -63,8 +68,10 @@ __global__ void fbmTerrainKernel(float* __restrict__ d_heightmap, erosion::FbmPa
     }
 
     const float invNMinus1 = 1.0f / static_cast<float>(params.gridSize - 1);
-    const float wx = static_cast<float>(x) * invNMinus1 * params.worldSize;
-    const float wz = static_cast<float>(y) * invNMinus1 * params.worldSize;
+    const float u = static_cast<float>(x) * invNMinus1;
+    const float v = static_cast<float>(y) * invNMinus1;
+    const float wx = u * params.worldSize;
+    const float wz = v * params.worldSize;
 
     // Leggera rotazione tra le ottave per eliminare allineamenti agli assi della griglia
     constexpr float cosR = 0.8f;
@@ -107,8 +114,47 @@ __global__ void fbmTerrainKernel(float* __restrict__ d_heightmap, erosion::FbmPa
     const float ridgeNorm = ridgeSum * invNorm;
     const float blended = lerpf(baseNorm, ridgeNorm, params.ridgeWeight);
 
-    // Leggera modellazione altimetrica (valli più morbide e cime più marcate)
-    const float shaped = powf(fmaxf(blended, 0.0f), 1.35f);
+    // Modellazione geologica specifica per il preset selezionato
+    float shaped = 0.0f;
+    switch (params.preset) {
+        case erosion::TerrainPreset::SmoothHills:
+            shaped = powf(fmaxf(blended, 0.0f), 1.15f);
+            break;
+
+        case erosion::TerrainPreset::CanyonBasin: {
+            const float nu = u * 2.0f - 1.0f;
+            const float nv = v * 2.0f - 1.0f;
+            const float rNorm = sqrtf(nu * nu + nv * nv);
+            const float meander = 0.28f * perlin2D(u * 2.5f, v * 2.5f,
+                                                   erosion::pcg_hash(params.seed ^ 0xA511E9B3u));
+            const float distCanyon = fabsf(nv - meander);
+            const float canyonWall = smoothstepf(0.08f, 0.44f, distCanyon);
+            const float terraced = canyonWall + 0.055f * sinf(canyonWall * 18.849556f) *
+                                   canyonWall * (1.0f - canyonWall);
+            const float outerRim = smoothstepf(0.62f, 1.15f, rNorm);
+            shaped = fminf(1.0f, 0.08f + 0.62f * terraced + (0.12f + 0.22f * terraced) * blended +
+                                 0.12f * outerRim);
+            break;
+        }
+
+        case erosion::TerrainPreset::VolcanicCrater: {
+            const float nu = u * 2.0f - 1.0f;
+            const float nv = v * 2.0f - 1.0f;
+            const float r = sqrtf(nu * nu + nv * nv);
+            const float rPert = fmaxf(0.0f, r + 0.06f * (baseNorm - 0.5f));
+            const float cone = expf(-2.6f * rPert * rPert);
+            const float caldera = 0.58f * expf(-24.0f * rPert * rPert);
+            const float macroShape = fmaxf(0.0f, cone - caldera);
+            shaped = fminf(1.0f, macroShape * (0.78f + 0.32f * blended) + 0.14f * blended);
+            break;
+        }
+
+        case erosion::TerrainPreset::AlpineRidges:
+        default:
+            shaped = powf(fmaxf(blended, 0.0f), 1.45f);
+            break;
+    }
+
     d_heightmap[y * params.gridSize + x] = shaped * params.amplitude;
 }
 

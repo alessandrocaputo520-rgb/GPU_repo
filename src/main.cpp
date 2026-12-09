@@ -25,9 +25,11 @@
 
 // Forza l'uso della GPU NVIDIA dedicata su laptop Windows (Optimus) per garantire
 // che il contesto OpenGL e il contesto CUDA condividano la stessa GPU fisica.
+#ifdef _WIN32
 extern "C" {
 __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
 }
+#endif
 
 namespace {
 
@@ -142,20 +144,29 @@ struct TerrainGpuState {
 };
 
 int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shader) {
-    std::printf("=== Step 1 Automated Verification ===\n");
-    const int resolutions[2] = {1024, 2048};
+    std::printf("=== Step 1 Automated Verification (All 4 Presets + Interop) ===\n");
+    const char* checkBenchIds[4] = {"BM-01", "BM-02", "BM-04", "BM-05"};
 
-    for (int N : resolutions) {
-        erosion::FbmParams params;
-        params.gridSize = N;
+    for (const char* bmId : checkBenchIds) {
+        const erosion::BenchmarkConfig* bm = erosion::findBenchmarkById(bmId);
+        if (!bm) {
+            return EXIT_FAILURE;
+        }
+        const erosion::FbmParams params = erosion::makeBenchmarkFbmParams(*bm);
+        const int N = params.gridSize;
         gpu.allocateAndGenerate(params);
 
-        // Verifica alcuni valori della heightmap in RAM host
+        // Verifica la heightmap generata in RAM host
         const size_t total = static_cast<size_t>(N) * static_cast<size_t>(N);
-        std::vector<float> sample(1024);
-        CUDA_CHECK(cudaMemcpy(sample.data(), gpu.d_heightmap, sample.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        float minH = sample[0], maxH = sample[0];
-        for (float h : sample) {
+        std::vector<float> hostMap(total);
+        CUDA_CHECK(cudaMemcpy(hostMap.data(), gpu.d_heightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+        float minH = hostMap[0], maxH = hostMap[0];
+        bool allFinite = true;
+        for (float h : hostMap) {
+            if (!std::isfinite(h)) {
+                allFinite = false;
+                break;
+            }
             if (h < minH) minH = h;
             if (h > maxH) maxH = h;
         }
@@ -164,27 +175,32 @@ int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shad
         glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         shader.use();
+        const float camDist = params.worldSize * 0.72f;
+        const glm::vec3 camPos(camDist, params.worldSize * 0.40f, camDist);
         glm::mat4 model(1.0f);
-        glm::mat4 view = glm::lookAt(glm::vec3(700.0f, 400.0f, 700.0f),
-                                     glm::vec3(0.0f, 40.0f, 0.0f),
+        glm::mat4 view = glm::lookAt(camPos,
+                                     glm::vec3(0.0f, params.amplitude * 0.25f, 0.0f),
                                      glm::vec3(0.0f, 1.0f, 0.0f));
-        glm::mat4 proj = glm::perspective(glm::radians(48.0f), 16.0f / 9.0f, 1.0f, 6000.0f);
+        glm::mat4 proj = glm::perspective(glm::radians(48.0f), 16.0f / 9.0f, 1.0f,
+                                          std::max(6000.0f, params.worldSize * 4.5f));
         shader.setMat4("uModel", model);
         shader.setMat4("uView", view);
         shader.setMat4("uProj", proj);
-        shader.setVec3("uCameraPos", glm::vec3(700.0f, 400.0f, 700.0f));
+        shader.setVec3("uCameraPos", camPos);
         shader.setVec3("uSunDir", glm::normalize(glm::vec3(0.6f, 0.7f, 0.4f)));
         shader.setFloat("uMaxHeight", params.amplitude);
-        shader.setFloat("uFogDensity", 0.00035f);
+        shader.setFloat("uFogDensity", 0.35f / params.worldSize);
         shader.setInt("uShowNormals", 0);
         gpu.mesh.draw();
         glFinish();
 
         const GLenum glErr = glGetError();
-        std::printf("Grid %dx%d (%zu vertices, %u tris) | fBm: %.3f ms | Interop: %.3f ms | H sample [%.2f, %.2f] | GL err: 0x%x\n",
-                    N, N, total, gpu.mesh.triangleCount(), gpu.lastFbmMs, gpu.lastInteropMs, minH, maxH, glErr);
+        std::printf("[%s] %-15s | %dx%d (world=%.0f, %zu verts, %u tris) | fBm: %.3f ms | Interop: %.3f ms | H [%.2f, %.2f] | GL err: 0x%x\n",
+                    bm->id, erosion::terrainPresetName(params.preset),
+                    N, N, params.worldSize, total, gpu.mesh.triangleCount(),
+                    gpu.lastFbmMs, gpu.lastInteropMs, minH, maxH, glErr);
 
-        if (glErr != GL_NO_ERROR || maxH <= minH) {
+        if (glErr != GL_NO_ERROR || !allFinite || maxH <= minH) {
             return EXIT_FAILURE;
         }
     }
@@ -198,11 +214,24 @@ int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shad
 int main(int argc, char** argv) {
     bool headlessCheck = false;
     int initialGrid = 1024;
+    const erosion::BenchmarkConfig* initialBenchmark = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check") == 0) {
             headlessCheck = true;
         } else if (std::strcmp(argv[i], "--grid") == 0 && i + 1 < argc) {
-            initialGrid = std::atoi(argv[++i]);
+            const int requested = std::atoi(argv[++i]);
+            if (requested == 1024 || requested == 2048 || requested == 4096) {
+                initialGrid = requested;
+            } else {
+                std::fprintf(stderr, "Risoluzione --grid %d non supportata (usa 1024, 2048 o 4096). Uso 1024.\n", requested);
+                initialGrid = 1024;
+            }
+        } else if (std::strcmp(argv[i], "--benchmark") == 0 && i + 1 < argc) {
+            const char* bmId = argv[++i];
+            initialBenchmark = erosion::findBenchmarkById(bmId);
+            if (!initialBenchmark) {
+                std::fprintf(stderr, "Benchmark '%s' non riconosciuto (attesi BM-01..BM-06).\n", bmId);
+            }
         }
     }
 
@@ -264,8 +293,9 @@ int main(int argc, char** argv) {
         return result;
     }
 
-    erosion::FbmParams fbmParams;
-    fbmParams.gridSize = (initialGrid == 2048) ? 2048 : 1024;
+    erosion::FbmParams fbmParams = initialBenchmark
+        ? erosion::makeBenchmarkFbmParams(*initialBenchmark)
+        : erosion::makePresetFbmParams(erosion::TerrainPreset::AlpineRidges, initialGrid);
     gpu.allocateAndGenerate(fbmParams);
 
     erosion::gl::Camera camera;
@@ -293,7 +323,17 @@ int main(int argc, char** argv) {
     bool vsync = false;
     float sunAzimuthDeg = 38.0f;
     float sunElevationDeg = 42.0f;
-    float fogDensity = 0.00035f;
+    float fogDensity = 0.35f / fbmParams.worldSize;
+    int selectedBenchmarkIdx = 1; // BM-02 (Alpine Ridges 1024x1024) di default
+    if (initialBenchmark) {
+        const erosion::BenchmarkConfig* suite = erosion::getBenchmarkSuite();
+        for (int i = 0; i < erosion::kNumBenchmarks - 1; ++i) {
+            if (std::strcmp(suite[i].id, initialBenchmark->id) == 0) {
+                selectedBenchmarkIdx = i;
+                break;
+            }
+        }
+    }
 
     double lastTime = glfwGetTime();
 
@@ -358,15 +398,46 @@ int main(int argc, char** argv) {
         ImGui::Begin("Hydraulic Erosion GPU - Step 1");
         ImGui::Text("GPU: %s (sm_%d%d)", gpuProp.name, gpuProp.major, gpuProp.minor);
         ImGui::Text("FPS: %.1f (%.2f ms/frame)", io.Framerate, 1000.0f / (io.Framerate > 0.0f ? io.Framerate : 1.0f));
+        const float cellSize = fbmParams.worldSize / static_cast<float>(fbmParams.gridSize - 1);
         ImGui::Text("Risoluzione: %dx%d (%u triangoli)", fbmParams.gridSize, fbmParams.gridSize, gpu.mesh.triangleCount());
+        ImGui::Text("World: %.0fx%.0f (cell: %.2f)", fbmParams.worldSize, fbmParams.worldSize, cellSize);
         ImGui::Text("fBm Kernel: %.3f ms | Interop VBO: %.3f ms", gpu.lastFbmMs, gpu.lastInteropMs);
         ImGui::Separator();
 
         if (ImGui::CollapsingHeader("Terreno fBm (GPU)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            int gridChoice = (fbmParams.gridSize == 2048) ? 1 : 0;
-            const char* gridItems[] = {"1024 x 1024", "2048 x 2048"};
-            if (ImGui::Combo("Risoluzione Griglia", &gridChoice, gridItems, 2)) {
-                fbmParams.gridSize = (gridChoice == 1) ? 2048 : 1024;
+            int presetIdx = static_cast<int>(fbmParams.preset);
+            const char* presetItems[] = {"Smooth Hills", "Alpine Ridges", "Canyon Basin", "Volcanic Crater"};
+            if (ImGui::Combo("Preset Terreno", &presetIdx, presetItems, 4)) {
+                fbmParams = erosion::makePresetFbmParams(
+                    static_cast<erosion::TerrainPreset>(presetIdx), fbmParams.gridSize, fbmParams.seed);
+                gpu.allocateAndGenerate(fbmParams);
+            }
+
+            const erosion::BenchmarkConfig* suite = erosion::getBenchmarkSuite();
+            const char* bmItems[] = {
+                "BM-01: Smooth Hills (1024, 250k, 3x3)",
+                "BM-02: Alpine Ridges (1024, 500k, 3x3)",
+                "BM-03: Alpine Ridges (1024, 500k, 5x5)",
+                "BM-04: Canyon Basin (2048, 1M, 3x3)",
+                "BM-05: Volcanic Crater (2048, 1M, 5x5)"
+            };
+            if (ImGui::Combo("Benchmark Quick-Load", &selectedBenchmarkIdx, bmItems, 5)) {
+                const auto& bm = suite[selectedBenchmarkIdx];
+                fbmParams = erosion::makeBenchmarkFbmParams(bm, fbmParams.seed);
+                fogDensity = 0.35f / fbmParams.worldSize;
+                camera.reset(fbmParams.worldSize, fbmParams.amplitude * 0.25f);
+                gpu.allocateAndGenerate(fbmParams);
+            }
+            ImGui::TextDisabled("BM-06 (4096x4096): usare hydraulic_erosion_bench o --grid 4096");
+
+            int gridChoice = (fbmParams.gridSize == 4096) ? 2 : ((fbmParams.gridSize == 2048) ? 1 : 0);
+            const char* gridItems[] = {"1024 x 1024", "2048 x 2048", "4096 x 4096 (CLI)"};
+            const int gridItemCount = (fbmParams.gridSize == 4096) ? 3 : 2;
+            if (ImGui::Combo("Risoluzione Griglia", &gridChoice, gridItems, gridItemCount)) {
+                fbmParams.gridSize = (gridChoice == 2) ? 4096 : ((gridChoice == 1) ? 2048 : 1024);
+                erosion::syncWorldSizeToGrid(fbmParams);
+                fogDensity = 0.35f / fbmParams.worldSize;
+                camera.reset(fbmParams.worldSize, fbmParams.amplitude * 0.25f);
                 gpu.allocateAndGenerate(fbmParams);
             }
 
@@ -378,7 +449,7 @@ int main(int argc, char** argv) {
             }
             regen |= ImGui::SliderInt("Ottave", &fbmParams.octaves, 1, 8);
             regen |= ImGui::SliderFloat("Frequenza", &fbmParams.frequency, 0.0008f, 0.0080f, "%.4f");
-            regen |= ImGui::SliderFloat("Ampiezza (Y)", &fbmParams.amplitude, 40.0f, 280.0f, "%.1f");
+            regen |= ImGui::SliderFloat("Ampiezza (Y)", &fbmParams.amplitude, 40.0f, 380.0f, "%.1f");
             regen |= ImGui::SliderFloat("Lacunarity", &fbmParams.lacunarity, 1.5f, 2.6f, "%.2f");
             regen |= ImGui::SliderFloat("Gain", &fbmParams.gain, 0.25f, 0.65f, "%.2f");
             regen |= ImGui::SliderFloat("Ridge Weight", &fbmParams.ridgeWeight, 0.0f, 1.0f, "%.2f");

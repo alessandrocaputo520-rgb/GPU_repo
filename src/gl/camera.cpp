@@ -13,6 +13,9 @@ Camera::Camera() {
 void Camera::reset(float worldSize, float centerHeight) {
     target_ = glm::vec3(0.0f, centerHeight, 0.0f);
     distance_ = worldSize * 0.96f;
+    maxOrbitDistance_ = std::max(3500.0f, worldSize * 2.5f);
+    farPlane = std::max(6000.0f, worldSize * 4.5f);
+    moveSpeed = std::max(320.0f, worldSize * 0.32f);
     orbitYawDeg_ = 45.0f;
     orbitPitchDeg_ = 30.0f;
 
@@ -70,9 +73,10 @@ void Camera::processLookDrag(float dx, float dy) {
 void Camera::processScroll(float yOffset) {
     if (mode_ == CameraMode::Orbit) {
         const float factor = std::pow(0.90f, yOffset);
-        distance_ = std::clamp(distance_ * factor, 40.0f, 3500.0f);
+        distance_ = std::clamp(distance_ * factor, 40.0f, maxOrbitDistance_);
     } else {
-        moveSpeed = std::clamp(moveSpeed * std::pow(1.15f, yOffset), 20.0f, 2000.0f);
+        const float maxFlySpeed = std::max(2000.0f, maxOrbitDistance_ * 0.8f);
+        moveSpeed = std::clamp(moveSpeed * std::pow(1.15f, yOffset), 20.0f, maxFlySpeed);
     }
 }
 
