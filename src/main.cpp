@@ -9,6 +9,7 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 #include <vector>
 
 #include "common/erosion_params.h"
+#include "common/metrics.h"
+#include "cpu/erosion_cpu.h"
 #include "cuda/cuda_kernels.h"
 #include "cuda/cuda_utils.cuh"
 #include "gl/camera.h"
@@ -106,10 +109,19 @@ void scrollCallback(GLFWwindow* window, double /*xoffset*/, double yoffset) {
 
 struct TerrainGpuState {
     float* d_heightmap = nullptr;
+    float* d_initialHeightmap = nullptr;
+    float* d_waterMap = nullptr;
     int allocatedGridSize = 0;
     erosion::gl::TerrainMesh mesh;
     float lastFbmMs = 0.0f;
     float lastInteropMs = 0.0f;
+
+    uint64_t totalDropletsSimulated = 0;
+    erosion::ErosionRunStats lastErosionStats{};
+    erosion::ErosionRunStats lastCpuValidationStats{};
+    erosion::ErosionRunStats lastGpuValidationStats{};
+    erosion::AccuracyMetrics lastValidation{};
+    bool hasValidation = false;
 
     void allocateAndGenerate(const erosion::FbmParams& params) {
         if (allocatedGridSize != params.gridSize) {
@@ -117,61 +129,203 @@ struct TerrainGpuState {
                 CUDA_CHECK(cudaFree(d_heightmap));
                 d_heightmap = nullptr;
             }
+            if (d_initialHeightmap != nullptr) {
+                CUDA_CHECK(cudaFree(d_initialHeightmap));
+                d_initialHeightmap = nullptr;
+            }
+            if (d_waterMap != nullptr) {
+                CUDA_CHECK(cudaFree(d_waterMap));
+                d_waterMap = nullptr;
+            }
             const size_t bytes = static_cast<size_t>(params.gridSize) *
                                  static_cast<size_t>(params.gridSize) * sizeof(float);
             CUDA_CHECK(cudaMalloc(&d_heightmap, bytes));
+            CUDA_CHECK(cudaMalloc(&d_initialHeightmap, bytes));
+            CUDA_CHECK(cudaMalloc(&d_waterMap, bytes));
             allocatedGridSize = params.gridSize;
             mesh.init(params.gridSize);
         }
         lastFbmMs = erosion::cuda::generateTerrainFbmGPU(d_heightmap, params);
+        const size_t bytes = static_cast<size_t>(params.gridSize) *
+                             static_cast<size_t>(params.gridSize) * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(d_initialHeightmap, d_heightmap, bytes, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemset(d_waterMap, 0, bytes));
+        totalDropletsSimulated = 0;
+        lastErosionStats = {};
+        hasValidation = false;
+        lastValidation = {};
         lastInteropMs = erosion::cuda::updateTerrainMeshFromHeightmap(
-            mesh.cudaVboResource(), d_heightmap, params.gridSize, params.worldSize);
+            mesh.cudaVboResource(), d_heightmap, params.gridSize, params.worldSize, d_waterMap);
+    }
+
+    void resetTerrainFromInitial(const erosion::FbmParams& params) {
+        if (!d_heightmap || !d_initialHeightmap || !d_waterMap || allocatedGridSize != params.gridSize) {
+            return;
+        }
+        const size_t bytes = static_cast<size_t>(params.gridSize) *
+                             static_cast<size_t>(params.gridSize) * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(d_heightmap, d_initialHeightmap, bytes, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemset(d_waterMap, 0, bytes));
+        totalDropletsSimulated = 0;
+        lastErosionStats = {};
+        hasValidation = false;
+        lastValidation = {};
+        syncMeshOnly(params);
+    }
+
+    void clearWaterMap(const erosion::FbmParams& params) {
+        if (!d_waterMap || allocatedGridSize != params.gridSize) {
+            return;
+        }
+        const size_t bytes = static_cast<size_t>(params.gridSize) *
+                             static_cast<size_t>(params.gridSize) * sizeof(float);
+        CUDA_CHECK(cudaMemset(d_waterMap, 0, bytes));
+        syncMeshOnly(params);
+    }
+
+    void decayWaterMap(float factor) {
+        if (!d_waterMap || allocatedGridSize <= 0) {
+            return;
+        }
+        erosion::cuda::decayWaterMapGPU(d_waterMap, allocatedGridSize, factor);
+    }
+
+    void autoPlaceWaterSourcesOnPeaks(erosion::SimParams& simParams) const {
+        if (!d_initialHeightmap || allocatedGridSize <= 0) {
+            return;
+        }
+        const int N = allocatedGridSize;
+        const size_t total = static_cast<size_t>(N) * static_cast<size_t>(N);
+        std::vector<float> hostMap(total);
+        CUDA_CHECK(cudaMemcpy(hostMap.data(), d_initialHeightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const int count = std::clamp(simParams.numWaterSources, 1, erosion::kMaxWaterSources);
+        const int cols = (count <= 1) ? 1 : ((count <= 4) ? 2 : 4);
+        const int rows = (count + cols - 1) / cols;
+
+        const int minIdx = static_cast<int>(0.10f * static_cast<float>(N - 1));
+        const int maxIdx = static_cast<int>(0.90f * static_cast<float>(N - 1));
+        const int span = std::max(1, maxIdx - minIdx);
+
+        for (int k = 0; k < count; ++k) {
+            const int r = k / cols;
+            const int c = k % cols;
+            const int xStart = minIdx + (c * span) / cols;
+            const int xEnd   = minIdx + ((c + 1) * span) / cols;
+            const int yStart = minIdx + (r * span) / rows;
+            const int yEnd   = minIdx + ((r + 1) * span) / rows;
+
+            int bestX = (xStart + xEnd) / 2;
+            int bestY = (yStart + yEnd) / 2;
+            float bestH = -1e30f;
+
+            for (int y = yStart; y < yEnd; ++y) {
+                const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(N);
+                for (int x = xStart; x < xEnd; ++x) {
+                    const float h = hostMap[rowOff + static_cast<size_t>(x)];
+                    if (h > bestH) {
+                        bestH = h;
+                        bestX = x;
+                        bestY = y;
+                    }
+                }
+            }
+
+            simParams.waterSources[k].normX = static_cast<float>(bestX) / static_cast<float>(N - 1);
+            simParams.waterSources[k].normY = static_cast<float>(bestY) / static_cast<float>(N - 1);
+        }
+    }
+
+    void runErosionBatch(erosion::ErosionTier tier,
+                         const erosion::SimParams& simParams,
+                         const erosion::FbmParams& fbmParams) {
+        if (!d_heightmap || allocatedGridSize != fbmParams.gridSize || simParams.numDroplets <= 0) {
+            return;
+        }
+        if (tier == erosion::ErosionTier::CpuSequential || tier == erosion::ErosionTier::CpuOpenMP) {
+            const size_t total = static_cast<size_t>(fbmParams.gridSize) *
+                                 static_cast<size_t>(fbmParams.gridSize);
+            const size_t bytes = total * sizeof(float);
+            std::vector<float> hostMap(total);
+            std::vector<float> hostWater(total);
+            CUDA_CHECK(cudaMemcpy(hostMap.data(), d_heightmap, bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hostWater.data(), d_waterMap, bytes, cudaMemcpyDeviceToHost));
+            lastErosionStats = (tier == erosion::ErosionTier::CpuSequential)
+                                   ? erosion::cpu::runErosionCpuSequential(hostMap.data(), simParams, hostWater.data())
+                                   : erosion::cpu::runErosionCpuOpenMP(hostMap.data(), simParams, hostWater.data());
+            CUDA_CHECK(cudaMemcpy(d_heightmap, hostMap.data(), bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_waterMap, hostWater.data(), bytes, cudaMemcpyHostToDevice));
+        } else {
+            lastErosionStats = erosion::cuda::runErosionGpuNaive(d_heightmap, simParams, d_waterMap);
+        }
+        totalDropletsSimulated += static_cast<uint64_t>(simParams.numDroplets);
+        syncMeshOnly(fbmParams);
+    }
+
+    void runRmseValidationAgainstCpu(const erosion::SimParams& baseSim,
+                                     const erosion::FbmParams& fbmParams,
+                                     int validationDroplets = 50000) {
+        if (!d_initialHeightmap || allocatedGridSize != fbmParams.gridSize) {
+            return;
+        }
+        const size_t total = static_cast<size_t>(fbmParams.gridSize) *
+                             static_cast<size_t>(fbmParams.gridSize);
+        const size_t bytes = total * sizeof(float);
+
+        std::vector<float> initMap(total);
+        CUDA_CHECK(cudaMemcpy(initMap.data(), d_initialHeightmap, bytes, cudaMemcpyDeviceToHost));
+        std::vector<float> cpuMap = initMap;
+
+        erosion::SimParams valSim = baseSim;
+        valSim.gridSize = fbmParams.gridSize;
+        valSim.numDroplets = validationDroplets;
+        valSim.useDeterministicPcgInNaive = true;
+
+        lastCpuValidationStats = erosion::cpu::runErosionCpuSequential(cpuMap.data(), valSim);
+
+        float* d_tmp = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tmp, bytes));
+        CUDA_CHECK(cudaMemcpy(d_tmp, d_initialHeightmap, bytes, cudaMemcpyDeviceToDevice));
+        lastGpuValidationStats = erosion::cuda::runErosionGpuNaive(d_tmp, valSim);
+
+        std::vector<float> gpuMap(total);
+        CUDA_CHECK(cudaMemcpy(gpuMap.data(), d_tmp, bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_tmp));
+
+        lastValidation = erosion::metrics::computeValidationMetrics(
+            initMap.data(), gpuMap.data(), cpuMap.data(), total,
+            lastGpuValidationStats.totalSuspendedSediment);
+        hasValidation = true;
     }
 
     void syncMeshOnly(const erosion::FbmParams& params) {
         lastInteropMs = erosion::cuda::updateTerrainMeshFromHeightmap(
-            mesh.cudaVboResource(), d_heightmap, params.gridSize, params.worldSize);
+            mesh.cudaVboResource(), d_heightmap, params.gridSize, params.worldSize, d_waterMap);
     }
 
     void cleanup() {
         mesh.destroy();
+        if (d_waterMap != nullptr) {
+            CUDA_CHECK(cudaFree(d_waterMap));
+            d_waterMap = nullptr;
+        }
         if (d_heightmap != nullptr) {
             CUDA_CHECK(cudaFree(d_heightmap));
             d_heightmap = nullptr;
+        }
+        if (d_initialHeightmap != nullptr) {
+            CUDA_CHECK(cudaFree(d_initialHeightmap));
+            d_initialHeightmap = nullptr;
         }
         allocatedGridSize = 0;
     }
 };
 
 int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shader) {
-    std::printf("=== Step 1 Automated Verification (All 4 Presets + Interop) ===\n");
+    std::printf("=== Step 1 + Step 2 Automated Verification (Presets + GPU Naive + Water + Interop) ===\n");
     const char* checkBenchIds[4] = {"BM-01", "BM-02", "BM-04", "BM-05"};
 
-    for (const char* bmId : checkBenchIds) {
-        const erosion::BenchmarkConfig* bm = erosion::findBenchmarkById(bmId);
-        if (!bm) {
-            return EXIT_FAILURE;
-        }
-        const erosion::FbmParams params = erosion::makeBenchmarkFbmParams(*bm);
-        const int N = params.gridSize;
-        gpu.allocateAndGenerate(params);
-
-        // Verifica la heightmap generata in RAM host
-        const size_t total = static_cast<size_t>(N) * static_cast<size_t>(N);
-        std::vector<float> hostMap(total);
-        CUDA_CHECK(cudaMemcpy(hostMap.data(), gpu.d_heightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
-        float minH = hostMap[0], maxH = hostMap[0];
-        bool allFinite = true;
-        for (float h : hostMap) {
-            if (!std::isfinite(h)) {
-                allFinite = false;
-                break;
-            }
-            if (h < minH) minH = h;
-            if (h > maxH) maxH = h;
-        }
-
-        // Esegui 1 draw call offscreen per verificare VAO/VBO/EBO + shader
+    auto renderAndCheckGl = [&](const erosion::FbmParams& params) -> GLenum {
         glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         shader.use();
@@ -191,10 +345,37 @@ int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shad
         shader.setFloat("uMaxHeight", params.amplitude);
         shader.setFloat("uFogDensity", 0.35f / params.worldSize);
         shader.setInt("uShowNormals", 0);
+        shader.setInt("uShowWater", 1);
+        shader.setFloat("uWaterIntensity", 1.5f);
         gpu.mesh.draw();
         glFinish();
+        return glGetError();
+    };
 
-        const GLenum glErr = glGetError();
+    for (const char* bmId : checkBenchIds) {
+        const erosion::BenchmarkConfig* bm = erosion::findBenchmarkById(bmId);
+        if (!bm) {
+            return EXIT_FAILURE;
+        }
+        const erosion::FbmParams params = erosion::makeBenchmarkFbmParams(*bm);
+        const int N = params.gridSize;
+        gpu.allocateAndGenerate(params);
+
+        const size_t total = static_cast<size_t>(N) * static_cast<size_t>(N);
+        std::vector<float> hostMap(total);
+        CUDA_CHECK(cudaMemcpy(hostMap.data(), gpu.d_heightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+        float minH = hostMap[0], maxH = hostMap[0];
+        bool allFinite = true;
+        for (float h : hostMap) {
+            if (!std::isfinite(h)) {
+                allFinite = false;
+                break;
+            }
+            if (h < minH) minH = h;
+            if (h > maxH) maxH = h;
+        }
+
+        const GLenum glErr = renderAndCheckGl(params);
         std::printf("[%s] %-15s | %dx%d (world=%.0f, %zu verts, %u tris) | fBm: %.3f ms | Interop: %.3f ms | H [%.2f, %.2f] | GL err: 0x%x\n",
                     bm->id, erosion::terrainPresetName(params.preset),
                     N, N, params.worldSize, total, gpu.mesh.triangleCount(),
@@ -205,7 +386,87 @@ int runAutomatedStep1Check(TerrainGpuState& gpu, const erosion::gl::Shader& shad
         }
     }
 
-    std::printf("Step 1 Verification: PASSED\n");
+    // Step 2: verifica GPU Naive (cuRAND 3x3 e PCG 5x5) + zero-copy interop + mass conservation
+    const char* erosionCheckIds[2] = {"BM-01", "BM-03"};
+    for (int idx = 0; idx < 2; ++idx) {
+        const erosion::BenchmarkConfig* bm = erosion::findBenchmarkById(erosionCheckIds[idx]);
+        if (!bm) {
+            return EXIT_FAILURE;
+        }
+        const erosion::FbmParams fbm = erosion::makeBenchmarkFbmParams(*bm);
+        erosion::SimParams sim = erosion::makeBenchmarkSimParams(*bm);
+        sim.numDroplets = 100000;
+        sim.useDeterministicPcgInNaive = (idx == 1);
+
+        gpu.allocateAndGenerate(fbm);
+        const size_t total = static_cast<size_t>(fbm.gridSize) * static_cast<size_t>(fbm.gridSize);
+        std::vector<float> initMap(total);
+        CUDA_CHECK(cudaMemcpy(initMap.data(), gpu.d_initialHeightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+
+        gpu.runErosionBatch(erosion::ErosionTier::GpuNaive, sim, fbm);
+
+        std::vector<float> erodedMap(total);
+        CUDA_CHECK(cudaMemcpy(erodedMap.data(), gpu.d_heightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+        const auto m = erosion::metrics::computeValidationMetrics(
+            initMap.data(), erodedMap.data(), nullptr, total, gpu.lastErosionStats.totalSuspendedSediment);
+
+        const GLenum glErr = renderAndCheckGl(fbm);
+        const int brushDiam = 2 * sim.brushRadius + 1;
+        std::printf("[Step2 %s %dx%d %s] droplets=%d | erosion=%.3f ms (%.2f Msteps/s) | interop=%.3f ms | relMassErr=%.2e | GL err: 0x%x\n",
+                    bm->id, brushDiam, brushDiam,
+                    sim.useDeterministicPcgInNaive ? "PCG" : "cuRAND",
+                    sim.numDroplets, gpu.lastErosionStats.elapsedMs,
+                    gpu.lastErosionStats.millionStepsPerSec(),
+                    gpu.lastInteropMs, m.relMassError, glErr);
+
+        if (glErr != GL_NO_ERROR || !m.allFinite || m.relMassError >= 1e-4) {
+            return EXIT_FAILURE;
+        }
+    }
+
+    // Verifica sorgenti fisse + mappa d'acqua + decay
+    {
+        const erosion::BenchmarkConfig* bm = erosion::findBenchmarkById("BM-02");
+        if (!bm) {
+            return EXIT_FAILURE;
+        }
+        const erosion::FbmParams fbm = erosion::makeBenchmarkFbmParams(*bm);
+        erosion::SimParams sim = erosion::makeBenchmarkSimParams(*bm);
+        sim.numDroplets = 50000;
+        sim.spawnMode = erosion::WaterSpawnMode::FixedSources;
+
+        gpu.allocateAndGenerate(fbm);
+        gpu.autoPlaceWaterSourcesOnPeaks(sim);
+        const size_t total = static_cast<size_t>(fbm.gridSize) * static_cast<size_t>(fbm.gridSize);
+        std::vector<float> initMap(total);
+        CUDA_CHECK(cudaMemcpy(initMap.data(), gpu.d_initialHeightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+
+        gpu.runErosionBatch(erosion::ErosionTier::GpuNaive, sim, fbm);
+        gpu.decayWaterMap(0.90f);
+        gpu.syncMeshOnly(fbm);
+
+        std::vector<float> erodedMap(total);
+        std::vector<float> waterMap(total);
+        CUDA_CHECK(cudaMemcpy(erodedMap.data(), gpu.d_heightmap, total * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(waterMap.data(), gpu.d_waterMap, total * sizeof(float), cudaMemcpyDeviceToHost));
+        float maxW = 0.0f;
+        for (float w : waterMap) {
+            if (!std::isfinite(w)) {
+                return EXIT_FAILURE;
+            }
+            if (w > maxW) maxW = w;
+        }
+        const auto m = erosion::metrics::computeValidationMetrics(
+            initMap.data(), erodedMap.data(), nullptr, total, gpu.lastErosionStats.totalSuspendedSediment);
+        const GLenum glErr = renderAndCheckGl(fbm);
+        std::printf("[Step2 Water %s FixedSources] droplets=%d | erosion=%.3f ms | maxWater=%.3f | relMassErr=%.2e | GL err: 0x%x\n",
+                    bm->id, sim.numDroplets, gpu.lastErosionStats.elapsedMs, maxW, m.relMassError, glErr);
+        if (glErr != GL_NO_ERROR || !m.allFinite || m.relMassError >= 1e-4 || maxW <= 0.0f) {
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("Step 1 + Step 2 Verification: PASSED\n");
     return EXIT_SUCCESS;
 }
 
@@ -249,7 +510,7 @@ int main(int argc, char** argv) {
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     }
 
-    GLFWwindow* window = glfwCreateWindow(1440, 900, "Hydraulic Erosion GPU - Step 1 (fBm + Zero-Copy OpenGL)", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1440, 900, "Hydraulic Erosion GPU - Step 2 (CPU + GPU Naive + Interop)", nullptr, nullptr);
     if (!window) {
         std::fprintf(stderr, "Impossibile creare la finestra GLFW (OpenGL 4.5).\n");
         glfwTerminate();
@@ -296,7 +557,12 @@ int main(int argc, char** argv) {
     erosion::FbmParams fbmParams = initialBenchmark
         ? erosion::makeBenchmarkFbmParams(*initialBenchmark)
         : erosion::makePresetFbmParams(erosion::TerrainPreset::AlpineRidges, initialGrid);
+    erosion::SimParams simParams = initialBenchmark
+        ? erosion::makeBenchmarkSimParams(*initialBenchmark)
+        : erosion::SimParams{};
+    simParams.gridSize = fbmParams.gridSize;
     gpu.allocateAndGenerate(fbmParams);
+    gpu.autoPlaceWaterSourcesOnPeaks(simParams);
 
     erosion::gl::Camera camera;
     camera.reset(fbmParams.worldSize, fbmParams.amplitude * 0.25f);
@@ -319,8 +585,14 @@ int main(int argc, char** argv) {
 
     bool wireframe = false;
     bool showNormals = false;
+    bool showWater = true;
+    float waterIntensity = 1.5f;
     bool continuousInterop = false;
     bool vsync = false;
+    bool liveErosion = false;
+    int liveDropletsPerSec = 30000;
+    float liveDropletAccumulator = 0.0f;
+    int uiTierIdx = 2; // 0: CPU Seq, 1: CPU OpenMP, 2: GPU Naive (cuRAND), 3: GPU Naive (PCG)
     float sunAzimuthDeg = 38.0f;
     float sunElevationDeg = 42.0f;
     float fogDensity = 0.35f / fbmParams.worldSize;
@@ -334,6 +606,13 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    auto resolveSelectedTier = [&](erosion::SimParams& sim) -> erosion::ErosionTier {
+        if (uiTierIdx == 0) return erosion::ErosionTier::CpuSequential;
+        if (uiTierIdx == 1) return erosion::ErosionTier::CpuOpenMP;
+        sim.useDeterministicPcgInNaive = (uiTierIdx == 3);
+        return erosion::ErosionTier::GpuNaive;
+    };
 
     double lastTime = glfwGetTime();
 
@@ -354,7 +633,25 @@ int main(int argc, char** argv) {
             camera.processKeyboard(fwd, back, left, right, up, down, dt);
         }
 
-        if (continuousInterop) {
+        if (liveErosion) {
+            const float clampedDt = std::min(std::max(dt, 0.0f), 0.05f);
+            liveDropletAccumulator += static_cast<float>(liveDropletsPerSec) * clampedDt;
+            gpu.decayWaterMap(std::pow(0.25f, clampedDt));
+
+            if (liveDropletAccumulator >= 256.0f) {
+                const int dropletsNow = static_cast<int>(liveDropletAccumulator);
+                liveDropletAccumulator -= static_cast<float>(dropletsNow);
+                erosion::SimParams liveSim = simParams;
+                liveSim.gridSize = fbmParams.gridSize;
+                liveSim.numDroplets = dropletsNow;
+                simParams.seed = erosion::pcg_hash(simParams.seed + 1u);
+                liveSim.seed = simParams.seed;
+                const erosion::ErosionTier tier = resolveSelectedTier(liveSim);
+                gpu.runErosionBatch(tier, liveSim, fbmParams);
+            } else {
+                gpu.syncMeshOnly(fbmParams);
+            }
+        } else if (continuousInterop) {
             gpu.syncMeshOnly(fbmParams);
         }
 
@@ -385,6 +682,8 @@ int main(int argc, char** argv) {
         terrainShader.setFloat("uMaxHeight", fbmParams.amplitude);
         terrainShader.setFloat("uFogDensity", fogDensity);
         terrainShader.setInt("uShowNormals", showNormals ? 1 : 0);
+        terrainShader.setInt("uShowWater", showWater ? 1 : 0);
+        terrainShader.setFloat("uWaterIntensity", waterIntensity);
 
         gpu.mesh.draw();
 
@@ -395,7 +694,7 @@ int main(int argc, char** argv) {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        ImGui::Begin("Hydraulic Erosion GPU - Step 1");
+        ImGui::Begin("Hydraulic Erosion GPU - Step 2");
         ImGui::Text("GPU: %s (sm_%d%d)", gpuProp.name, gpuProp.major, gpuProp.minor);
         ImGui::Text("FPS: %.1f (%.2f ms/frame)", io.Framerate, 1000.0f / (io.Framerate > 0.0f ? io.Framerate : 1.0f));
         const float cellSize = fbmParams.worldSize / static_cast<float>(fbmParams.gridSize - 1);
@@ -410,7 +709,9 @@ int main(int argc, char** argv) {
             if (ImGui::Combo("Preset Terreno", &presetIdx, presetItems, 4)) {
                 fbmParams = erosion::makePresetFbmParams(
                     static_cast<erosion::TerrainPreset>(presetIdx), fbmParams.gridSize, fbmParams.seed);
+                liveDropletAccumulator = 0.0f;
                 gpu.allocateAndGenerate(fbmParams);
+                gpu.autoPlaceWaterSourcesOnPeaks(simParams);
             }
 
             const erosion::BenchmarkConfig* suite = erosion::getBenchmarkSuite();
@@ -424,9 +725,22 @@ int main(int argc, char** argv) {
             if (ImGui::Combo("Benchmark Quick-Load", &selectedBenchmarkIdx, bmItems, 5)) {
                 const auto& bm = suite[selectedBenchmarkIdx];
                 fbmParams = erosion::makeBenchmarkFbmParams(bm, fbmParams.seed);
+                const bool preservePcg = simParams.useDeterministicPcgInNaive;
+                const auto preserveSpawnMode = simParams.spawnMode;
+                const int preserveNumSrc = simParams.numWaterSources;
+                const float preserveRadius = simParams.waterSources[0].radius;
+                simParams = erosion::makeBenchmarkSimParams(bm);
+                simParams.useDeterministicPcgInNaive = preservePcg;
+                simParams.spawnMode = preserveSpawnMode;
+                simParams.numWaterSources = preserveNumSrc;
+                for (int s = 0; s < erosion::kMaxWaterSources; ++s) {
+                    simParams.waterSources[s].radius = preserveRadius;
+                }
                 fogDensity = 0.35f / fbmParams.worldSize;
                 camera.reset(fbmParams.worldSize, fbmParams.amplitude * 0.25f);
+                liveDropletAccumulator = 0.0f;
                 gpu.allocateAndGenerate(fbmParams);
+                gpu.autoPlaceWaterSourcesOnPeaks(simParams);
             }
             ImGui::TextDisabled("BM-06 (4096x4096): usare hydraulic_erosion_bench o --grid 4096");
 
@@ -436,9 +750,12 @@ int main(int argc, char** argv) {
             if (ImGui::Combo("Risoluzione Griglia", &gridChoice, gridItems, gridItemCount)) {
                 fbmParams.gridSize = (gridChoice == 2) ? 4096 : ((gridChoice == 1) ? 2048 : 1024);
                 erosion::syncWorldSizeToGrid(fbmParams);
+                simParams.gridSize = fbmParams.gridSize;
                 fogDensity = 0.35f / fbmParams.worldSize;
                 camera.reset(fbmParams.worldSize, fbmParams.amplitude * 0.25f);
+                liveDropletAccumulator = 0.0f;
                 gpu.allocateAndGenerate(fbmParams);
+                gpu.autoPlaceWaterSourcesOnPeaks(simParams);
             }
 
             bool regen = false;
@@ -464,7 +781,128 @@ int main(int argc, char** argv) {
             }
 
             if (regen) {
+                liveDropletAccumulator = 0.0f;
                 gpu.allocateAndGenerate(fbmParams);
+                gpu.autoPlaceWaterSourcesOnPeaks(simParams);
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Erosione Idraulica (Step 2)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* tierItems[] = {
+                "CPU Sequential",
+                "CPU OpenMP",
+                "GPU Naive (cuRAND)",
+                "GPU Naive (PCG)"
+            };
+            ImGui::Combo("Tier Implementativo", &uiTierIdx, tierItems, 4);
+
+            int brushChoice = (simParams.brushRadius >= 2) ? 1 : 0;
+            const char* brushItems[] = {"3x3 (9 celle)", "5x5 (25 celle)"};
+            if (ImGui::Combo("Brush Erosione", &brushChoice, brushItems, 2)) {
+                simParams.brushRadius = (brushChoice == 1) ? 2 : 1;
+            }
+
+            int spawnChoice = static_cast<int>(simParams.spawnMode);
+            const char* spawnItems[] = {"Pioggia Uniforme (Beyer 2015)", "Sorgenti Fisse"};
+            if (ImGui::Combo("Sorgente Acqua", &spawnChoice, spawnItems, 2)) {
+                simParams.spawnMode = static_cast<erosion::WaterSpawnMode>(spawnChoice);
+            }
+
+            if (simParams.spawnMode == erosion::WaterSpawnMode::FixedSources) {
+                if (ImGui::SliderInt("Numero Sorgenti", &simParams.numWaterSources, 1, erosion::kMaxWaterSources)) {
+                    gpu.autoPlaceWaterSourcesOnPeaks(simParams);
+                }
+                float srcRadius = simParams.waterSources[0].radius;
+                if (ImGui::SliderFloat("Raggio Sorgente", &srcRadius, 0.005f, 0.060f, "%.3f")) {
+                    for (int s = 0; s < erosion::kMaxWaterSources; ++s) {
+                        simParams.waterSources[s].radius = srcRadius;
+                    }
+                }
+                if (ImGui::Button("Posiziona sulle Cime")) {
+                    gpu.autoPlaceWaterSourcesOnPeaks(simParams);
+                }
+                if (ImGui::TreeNode("Coordinate Sorgenti")) {
+                    for (int s = 0; s < simParams.numWaterSources; ++s) {
+                        ImGui::PushID(s);
+                        ImGui::SliderFloat("X", &simParams.waterSources[s].normX, 0.06f, 0.94f, "%.2f");
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(100.0f);
+                        ImGui::SliderFloat("Y", &simParams.waterSources[s].normY, 0.06f, 0.94f, "%.2f");
+                        ImGui::PopID();
+                    }
+                    ImGui::TreePop();
+                }
+            }
+
+            ImGui::Checkbox("Visualizza Acqua", &showWater);
+            if (showWater) {
+                ImGui::SliderFloat("Intensita Acqua", &waterIntensity, 0.2f, 5.0f, "%.2f");
+                ImGui::SameLine();
+                if (ImGui::Button("Pulisci Acqua")) {
+                    gpu.clearWaterMap(fbmParams);
+                }
+            }
+
+            ImGui::SliderInt("Gocce per Batch", &simParams.numDroplets, 10000, 1000000);
+
+            if (ImGui::Button("Esegui Batch")) {
+                erosion::SimParams batchSim = simParams;
+                batchSim.gridSize = fbmParams.gridSize;
+                simParams.seed = erosion::pcg_hash(simParams.seed + 1u);
+                batchSim.seed = simParams.seed;
+                const erosion::ErosionTier tier = resolveSelectedTier(batchSim);
+                gpu.runErosionBatch(tier, batchSim, fbmParams);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Terreno (fBm)")) {
+                liveDropletAccumulator = 0.0f;
+                gpu.resetTerrainFromInitial(fbmParams);
+            }
+
+            if (ImGui::Button("Valida RMSE vs CPU (50k)")) {
+                gpu.runRmseValidationAgainstCpu(simParams, fbmParams, 50000);
+            }
+
+            if (ImGui::Checkbox("Live Erosion", &liveErosion)) {
+                liveDropletAccumulator = 0.0f;
+            }
+            if (liveErosion) {
+                ImGui::SliderInt("Gocce / Secondo", &liveDropletsPerSec, 2000, 500000);
+            }
+
+            if (ImGui::TreeNode("Parametri Fisici")) {
+                ImGui::SliderInt("Max Steps", &simParams.maxSteps, 16, 128);
+                ImGui::SliderFloat("Inertia", &simParams.inertia, 0.0f, 0.5f, "%.3f");
+                ImGui::SliderFloat("Gravity", &simParams.gravity, 0.5f, 12.0f, "%.2f");
+                ImGui::SliderFloat("Evap Rate", &simParams.evapRate, 0.002f, 0.10f, "%.3f");
+                ImGui::SliderFloat("Capacity Factor", &simParams.sedimentCapacityFactor, 0.5f, 12.0f, "%.2f");
+                ImGui::SliderFloat("Min Slope", &simParams.minSlope, 0.001f, 0.05f, "%.3f");
+                ImGui::SliderFloat("Erode Speed", &simParams.erodeSpeed, 0.01f, 0.50f, "%.2f");
+                ImGui::SliderFloat("Deposit Speed", &simParams.depositSpeed, 0.01f, 0.50f, "%.2f");
+                ImGui::SliderFloat("Max Erode / Step", &simParams.maxErodePerStep, 0.01f, 0.50f, "%.2f");
+                ImGui::SliderFloat("Max Speed", &simParams.maxDropletSpeed, 1.0f, 15.0f, "%.1f");
+                ImGui::TreePop();
+            }
+
+            ImGui::Separator();
+            ImGui::Text("Gocce accumulate: %llu", static_cast<unsigned long long>(gpu.totalDropletsSimulated));
+            ImGui::Text("Ultimo batch: %.3f ms | %.2f Msteps/s | %.2f ns/step",
+                        gpu.lastErosionStats.elapsedMs,
+                        gpu.lastErosionStats.millionStepsPerSec(),
+                        gpu.lastErosionStats.nsPerDropletStep());
+
+            if (gpu.hasValidation) {
+                const double speedup = (gpu.lastGpuValidationStats.elapsedMs > 0.0f)
+                                           ? (gpu.lastCpuValidationStats.elapsedMs / gpu.lastGpuValidationStats.elapsedMs)
+                                           : 0.0;
+                ImGui::Text("Val (50k): CPU %.2f ms | GPU PCG %.2f ms (%.2fx)",
+                            gpu.lastCpuValidationStats.elapsedMs,
+                            gpu.lastGpuValidationStats.elapsedMs,
+                            speedup);
+                ImGui::Text("RMSE: %.4e | Max Err: %.4e | Rel Mass Err: %.2e",
+                            gpu.lastValidation.rmse,
+                            gpu.lastValidation.maxAbsError,
+                            gpu.lastValidation.relMassError);
             }
         }
 

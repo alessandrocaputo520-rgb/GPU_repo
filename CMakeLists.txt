@@ -37,7 +37,9 @@ find_package(OpenMP)
 # ------------------------------------------------------------------------------
 add_executable(hydraulic_erosion_bench
     src/bench_main.cpp
+    src/cpu/erosion_cpu.cpp
     src/cuda/fbm_kernel.cu
+    src/cuda/erosion_naive.cu
 )
 
 target_include_directories(hydraulic_erosion_bench PRIVATE
@@ -136,10 +138,12 @@ if(ENABLE_GUI)
 
     add_executable(hydraulic_erosion
         src/main.cpp
+        src/cpu/erosion_cpu.cpp
         src/gl/shader.cpp
         src/gl/camera.cpp
         src/gl/terrain_mesh.cpp
         src/cuda/fbm_kernel.cu
+        src/cuda/erosion_naive.cu
         src/cuda/mesh_interop.cu
     )
 

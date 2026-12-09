@@ -33,6 +33,19 @@ enum class TerrainPreset : int {
     VolcanicCrater = 3
 };
 
+enum class WaterSpawnMode : int {
+    UniformRain = 0,
+    FixedSources = 1
+};
+
+inline constexpr int kMaxWaterSources = 8;
+
+struct WaterSource {
+    float normX = 0.5f;   // [0, 1] coordinata normalizzata su griglia
+    float normY = 0.5f;   // [0, 1] coordinata normalizzata su griglia
+    float radius = 0.020f; // raggio di dispersione rispetto a gridSize
+};
+
 inline const char* terrainPresetName(TerrainPreset preset) {
     switch (preset) {
         case TerrainPreset::SmoothHills:    return "Smooth Hills";
@@ -109,13 +122,15 @@ struct SimParams {
     int numDroplets = 250000;
     int maxSteps = 64;
     int brushRadius = 1;          // 1 -> 3x3, 2 -> 5x5
-    float inertia = 0.08f;
-    float gravity = 4.0f;
-    float evapRate = 0.02f;
-    float sedimentCapacityFactor = 4.0f;
-    float minSlope = 0.01f;
-    float erodeSpeed = 0.30f;
-    float depositSpeed = 0.30f;
+    float inertia = 0.05f;
+    float gravity = 1.5f;
+    float evapRate = 0.03f;
+    float sedimentCapacityFactor = 1.5f;
+    float minSlope = 0.005f;
+    float erodeSpeed = 0.08f;
+    float depositSpeed = 0.15f;
+    float maxErodePerStep = 0.08f;
+    float maxDropletSpeed = 4.0f;
     float initialWater = 1.0f;
     float initialSpeed = 1.0f;
     float minWater = 0.001f;
@@ -124,6 +139,19 @@ struct SimParams {
     // su Nsight Compute contro il PCG stateless di GPU Optimized; impostare a true
     // per forzare spawn deterministici PCG 1-a-1 nella validazione RMSE contro la CPU.
     bool useDeterministicPcgInNaive = false;
+
+    WaterSpawnMode spawnMode = WaterSpawnMode::UniformRain;
+    int numWaterSources = 4;
+    WaterSource waterSources[kMaxWaterSources] = {
+        {0.28f, 0.30f, 0.020f},
+        {0.72f, 0.28f, 0.020f},
+        {0.32f, 0.72f, 0.020f},
+        {0.68f, 0.70f, 0.020f},
+        {0.50f, 0.50f, 0.020f},
+        {0.50f, 0.22f, 0.020f},
+        {0.22f, 0.50f, 0.020f},
+        {0.78f, 0.50f, 0.020f}
+    };
 };
 
 struct BenchmarkConfig {
@@ -198,6 +226,8 @@ inline SimParams makeBenchmarkSimParams(const BenchmarkConfig& bm) {
 struct TerrainVertex {
     float px, py, pz;
     float nx, ny, nz;
+    float water;
+    float pad;
 };
 
 // Stateless PCG hash (condiviso tra CPU e GPU per spawn deterministici).

@@ -3,12 +3,15 @@
 in vec3 vWorldPos;
 in vec3 vNormal;
 in float vHeight;
+in float vWater;
 
 uniform vec3 uCameraPos;
 uniform vec3 uSunDir;
 uniform float uMaxHeight;
 uniform float uFogDensity;
 uniform int uShowNormals;
+uniform int uShowWater;
+uniform float uWaterIntensity;
 
 out vec4 FragColor;
 
@@ -50,6 +53,15 @@ void main() {
     float snowMask = snowAltitude * snowFlatness;
     albedo = mix(albedo, snowCol, snowMask);
 
+    float waterFlow = 0.0;
+    float streamMask = 0.0;
+    if (uShowWater != 0) {
+        waterFlow = 1.0 - exp(-max(vWater, 0.0) * max(uWaterIntensity, 0.0));
+        float wetMask = smoothstep(0.03, 0.25, waterFlow);
+        albedo *= mix(1.0, 0.72, wetMask);
+        streamMask = smoothstep(0.12, 0.65, waterFlow);
+    }
+
     // Illuminazione direzionale + luce emisferica cielo/suolo
     vec3 L = normalize(uSunDir);
     vec3 V = normalize(uCameraPos - vWorldPos);
@@ -69,6 +81,23 @@ void main() {
     float spec = pow(max(dot(N, H), 0.0), specPower) * specStrength;
 
     vec3 lit = albedo * (ambient + sunColor * NdotL) + sunColor * spec;
+
+    // Overlay rivoli e fiumi d'acqua scorrente
+    if (streamMask > 0.001) {
+        vec3 shallowCol = vec3(0.14, 0.50, 0.68);
+        vec3 deepCol    = vec3(0.03, 0.20, 0.42);
+        vec3 waterCol   = mix(shallowCol, deepCol, smoothstep(0.15, 0.90, waterFlow));
+
+        float foam = streamMask * smoothstep(0.28, 0.62, slope) * 0.55;
+        vec3 waterLit = waterCol * (ambient + sunColor * (0.25 + 0.75 * NdotL));
+        waterLit = mix(waterLit, vec3(0.88, 0.94, 0.98), foam);
+
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+        waterLit = mix(waterLit, skyAmbient * 1.15, fresnel * 0.42);
+
+        float waterSpec = pow(max(dot(N, H), 0.0), 96.0) * 0.75 * streamMask;
+        lit = mix(lit, waterLit, streamMask * 0.88) + sunColor * waterSpec;
+    }
 
     // Nebbia atmosferica esponenziale
     float dist = length(uCameraPos - vWorldPos);

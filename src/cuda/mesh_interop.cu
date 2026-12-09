@@ -7,6 +7,7 @@ namespace {
 
 __global__ void updateTerrainMeshKernel(erosion::TerrainVertex* __restrict__ vertices,
                                         const float* __restrict__ d_heightmap,
+                                        const float* __restrict__ d_waterMap,
                                         int gridSize,
                                         float worldSize) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -45,6 +46,16 @@ __global__ void updateTerrainMeshKernel(erosion::TerrainVertex* __restrict__ ver
 
     const float invLen = rsqrtf(nxRaw * nxRaw + nyRaw * nyRaw + nzRaw * nzRaw);
 
+    float waterVal = 0.0f;
+    if (d_waterMap != nullptr) {
+        const float wC = d_waterMap[idx];
+        const float wL = d_waterMap[y * gridSize + xm];
+        const float wR = d_waterMap[y * gridSize + xp];
+        const float wD = d_waterMap[ym * gridSize + x];
+        const float wU = d_waterMap[yp * gridSize + x];
+        waterVal = 0.5f * wC + 0.125f * (wL + wR + wD + wU);
+    }
+
     erosion::TerrainVertex v;
     v.px = px;
     v.py = h;
@@ -52,7 +63,18 @@ __global__ void updateTerrainMeshKernel(erosion::TerrainVertex* __restrict__ ver
     v.nx = nxRaw * invLen;
     v.ny = nyRaw * invLen;
     v.nz = nzRaw * invLen;
+    v.water = waterVal;
+    v.pad = 0.0f;
     vertices[idx] = v;
+}
+
+__global__ void decayWaterMapKernel(float* __restrict__ d_waterMap,
+                                    size_t totalCells,
+                                    float decayFactor) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < totalCells) {
+        d_waterMap[idx] *= decayFactor;
+    }
 }
 
 } // namespace
@@ -63,6 +85,7 @@ float updateTerrainMeshFromHeightmap(cudaGraphicsResource_t vboResource,
                                      const float* d_heightmap,
                                      int gridSize,
                                      float worldSize,
+                                     const float* d_waterMap,
                                      cudaStream_t stream) {
     cudaEvent_t startEvent = nullptr;
     cudaEvent_t stopEvent = nullptr;
@@ -83,7 +106,8 @@ float updateTerrainMeshFromHeightmap(cudaGraphicsResource_t vboResource,
     const dim3 block(32, 8);
     const dim3 grid(divUp(gridSize, block.x), divUp(gridSize, block.y));
 
-    updateTerrainMeshKernel<<<grid, block, 0, stream>>>(d_vertices, d_heightmap, gridSize, worldSize);
+    updateTerrainMeshKernel<<<grid, block, 0, stream>>>(
+        d_vertices, d_heightmap, d_waterMap, gridSize, worldSize);
     CUDA_CHECK_LAST_ERROR();
 
     CUDA_CHECK(cudaGraphicsUnmapResources(1, &vboResource, stream));
@@ -97,6 +121,17 @@ float updateTerrainMeshFromHeightmap(cudaGraphicsResource_t vboResource,
     CUDA_CHECK(cudaEventDestroy(startEvent));
     CUDA_CHECK(cudaEventDestroy(stopEvent));
     return elapsedMs;
+}
+
+void decayWaterMapGPU(float* d_waterMap, int gridSize, float decayFactor, cudaStream_t stream) {
+    if (!d_waterMap || gridSize <= 0) {
+        return;
+    }
+    const size_t totalCells = static_cast<size_t>(gridSize) * static_cast<size_t>(gridSize);
+    constexpr int kThreads = 256;
+    const int blocks = static_cast<int>((totalCells + kThreads - 1) / kThreads);
+    decayWaterMapKernel<<<blocks, kThreads, 0, stream>>>(d_waterMap, totalCells, decayFactor);
+    CUDA_CHECK_LAST_ERROR();
 }
 
 } // namespace erosion::cuda
